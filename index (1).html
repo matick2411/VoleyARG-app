@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analizador de remate</title>
+<style>
+:root{color-scheme:light;--fondo:#eef3fb;--tinta:#10254a;--caja:#fff;--azul:#1d55c4;--pelota:#ffc928}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--fondo:#0c1730;--tinta:#e8eefb;--caja:#172647;--azul:#3d76e8}}
+body{margin:0 auto;max-width:36rem;padding:1rem;background:var(--fondo);color:var(--tinta);font:1rem/1.5 system-ui,sans-serif}
+h1{font-size:2rem;line-height:1.1;border-bottom:6px solid var(--pelota);padding-bottom:.5rem}
+label{display:block;background:var(--azul);color:#fff;padding:1rem;border-radius:.5rem;text-align:center;font-weight:700}
+input{display:block;width:100%;margin-top:.5rem}
+canvas{width:100%;margin-top:1rem;display:none}
+button{padding:.6rem 1rem;margin:.25rem .25rem 0 0;border:2px solid var(--azul);background:var(--caja);color:var(--tinta);border-radius:.4rem}
+.res{background:var(--caja);padding:.75rem 1rem;border-radius:.5rem;margin-top:1rem}
+a{color:inherit}
+</style>
+</head>
+<body>
+<h1>Analizador de remate</h1>
+<p>Filmá de costado, con el celular quieto, el cuerpo entero en cuadro y vos solo. Video de hasta 15 segundos con un remate.</p>
+<p>Tu altura en cm: <input id="altura" type="number" inputmode="numeric" placeholder="175" style="width:6rem;display:inline"></p>
+<label>Elegir video<input id="archivo" type="file" accept="video/*"></label>
+<p id="estado" role="status"></p>
+<canvas id="lienzo"></canvas>
+<p id="pedido"></p>
+<div id="botones"></div>
+<div id="resultados"></div>
+<p><small>Prueba experimental. Las medidas son aproximadas y las referencias son orientativas: confirmalas con tu entrenador. El video no se sube a ningún lado.</small></p>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const $ = id => document.getElementById(id);
+const video = document.createElement("video");
+video.muted = true; video.playsInline = true; video.preload = "auto";
+const lienzo = $("lienzo"), ctx = lienzo.getContext("2d");
+let detector, huesos, reloj = 0, ocupado = false, paso = "";
+
+async function cargarDetector(){
+  if (detector) return;
+  const { PoseLandmarker, FilesetResolver } = await import(CDN + "/vision_bundle.mjs");
+  const archivos = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+  huesos = PoseLandmarker.POSE_CONNECTIONS;
+  detector = await PoseLandmarker.createFromOptions(archivos, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task" },
+    runningMode: "VIDEO", numPoses: 1
+  });
+}
+
+const esperar = (evento) => new Promise((ok, mal) => {
+  video.addEventListener(evento, ok, { once: true });
+  video.addEventListener("error", () => mal(new Error("No pude abrir ese video")), { once: true });
+});
+
+async function irA(t){
+  const listo = esperar("seeked");
+  video.currentTime = t;
+  await listo;
+}
+
+// ángulo en grados en el punto b
+function angulo(a, b, c){
+  const r = Math.abs(Math.atan2(c.y-b.y, c.x-b.x) - Math.atan2(a.y-b.y, a.x-b.x)) * 180 / Math.PI;
+  return Math.round(r > 180 ? 360 - r : r);
+}
+const visible = (p, ids) => ids.every(i => (p[i].visibility ?? 1) > 0.5);
+
+async function mostrar(cuadro){
+  await irA(cuadro.t);
+  ctx.drawImage(video, 0, 0, lienzo.width, lienzo.height);
+  ctx.strokeStyle = "#ffc928"; ctx.lineWidth = Math.max(3, lienzo.width / 200);
+  for (const { start, end } of huesos){
+    const a = cuadro.p[start], b = cuadro.p[end];
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+}
+
+let S;
+function tarjeta(titulo, valor, meta, texto, busqueda){
+  const url = "https://www.youtube.com/results?search_query=" + encodeURIComponent(busqueda);
+  return `<div class="res"><strong>${titulo}: ${valor}</strong><br>Apuntá a: ${meta}<br>${texto}<br><a href="${url}" target="_blank" rel="noopener">Buscar videos de ejercicios</a></div>`;
+}
+
+async function analizar(file){
+  S = null; $("pedido").textContent = "";
+  $("botones").innerHTML = $("resultados").innerHTML = "";
+  lienzo.style.display = "none";
+  $("estado").textContent = "Cargando el detector (la primera vez tarda un poco)…";
+  paso = "cargar el detector";
+  await cargarDetector();
+  paso = "abrir el video";
+  const cargado = esperar("loadeddata");
+  video.src = URL.createObjectURL(file);
+  video.load();
+  await cargado;
+  if (!(video.duration <= 15.5)) throw new Error("Recortá el video a 15 segundos o menos");
+  lienzo.width = video.videoWidth; lienzo.height = video.videoHeight;
+
+  paso = "analizar el video";
+  const cuadros = [];
+  for (let t = 0.01; t < video.duration; t += 1/15){
+    await irA(t);
+    reloj += 100; // MediaPipe exige tiempos siempre crecientes
+    const r = detector.detectForVideo(video, reloj);
+    if (r.landmarks.length){
+      // pasar a píxeles para que los ángulos no se deformen
+      const p = r.landmarks[0].map(q => ({ x: q.x*lienzo.width, y: q.y*lienzo.height, visibility: q.visibility }));
+      cuadros.push({ t, p });
+    }
+    $("estado").textContent = `Analizando… ${Math.round(t / video.duration * 100)} %`;
+  }
+
+  paso = "buscar el golpe";
+  let golpe = -1, lado, alto = Infinity;
+  cuadros.forEach((c, i) => {
+    for (const [m, h, co] of [[15,11,13],[16,12,14]])
+      if (visible(c.p, [m, h, co]) && c.p[m].y < c.p[h].y && c.p[m].y < alto){ alto = c.p[m].y; golpe = i; lado = [m, h, co]; }
+  });
+  if (golpe < 0) throw new Error("No encontré el golpe. Probá con más luz y el cuerpo entero en cuadro");
+  S = { cuadros, golpe, lado, pelota: null, red: null, marcando: null };
+
+  for (const [nombre, accion] of [
+    ["◀ Antes", () => mover(-1)], ["Después ▶", () => mover(1)],
+    ["Marcar pelota", () => pedir("pelota", "Elegí con Antes/Después el momento del golpe y tocá la pelota en la imagen.")],
+    ["Marcar red", () => pedir("red", "Tocá en la imagen el piso justo debajo de la red.")]
+  ]){
+    const bt = document.createElement("button");
+    bt.textContent = nombre;
+    bt.onclick = () => { if (!ocupado) accion(); };
+    $("botones").append(bt);
+  }
+  lienzo.style.display = "block";
+  await mostrar(cuadros[golpe]);
+  informe();
+  $("estado").textContent = "Listo. Ahora marcá la pelota y la red para ver carrera y tiempo de salto.";
+}
+
+function pedir(que, texto){ S.marcando = que; $("pedido").textContent = texto; }
+
+async function mover(d){
+  ocupado = true;
+  S.golpe = Math.max(0, Math.min(S.cuadros.length - 1, S.golpe + d));
+  S.pelota = null;
+  await mostrar(S.cuadros[S.golpe]);
+  informe();
+  ocupado = false;
+}
+
+lienzo.onclick = (e) => {
+  if (!S || !S.marcando || ocupado) return;
+  const caja = lienzo.getBoundingClientRect();
+  const punto = { x: (e.clientX - caja.left) * lienzo.width / caja.width, y: (e.clientY - caja.top) * lienzo.height / caja.height };
+  S[S.marcando] = punto;
+  ctx.fillStyle = "#ff3d71"; ctx.beginPath(); ctx.arc(punto.x, punto.y, lienzo.width / 60, 0, 7); ctx.fill();
+  S.marcando = null; $("pedido").textContent = "";
+  informe();
+};
+
+function informe(){
+  const { cuadros, golpe, lado, pelota, red } = S;
+  const g = cuadros[golpe], previos = cuadros.filter(c => c.t < g.t && c.t > g.t - 1.5);
+  let carga, rodilla = 181;
+  for (const c of previos) for (const [a, b, d] of [[23,25,27],[24,26,28]]){
+    if (!visible(c.p, [a, b, d])) continue;
+    const v = angulo(c.p[a], c.p[b], c.p[d]);
+    if (v < rodilla){ rodilla = v; carga = c; }
+  }
+
+  const brazo = angulo(g.p[lado[1]], g.p[lado[2]], g.p[lado[0]]);
+  let html = tarjeta("Brazo al pegar", brazo + "°", "entre 155° y 175°",
+    brazo >= 155 ? "Bien: pegás con el brazo extendido. Mantenelo." : "Te falta estirar el codo. Ejercicio: 3 series de 10 golpes contra la pared, pegando lo más alto posible.",
+    "voley remate extension de brazo ejercicios");
+
+  if (carga) html += tarjeta("Rodilla antes de saltar", rodilla + "°", "entre 90° y 115° (en un ataque rápido de central puede ser un poco más)",
+    rodilla > 115 ? "Bajá un poco más en el último paso. Ejercicio: 3 series de 8 carreras sin pelota, frenando abajo y saltando enseguida."
+    : rodilla < 90 ? "Bajás demasiado y podés perder velocidad. Probá un apoyo más corto y explosivo." : "Bien: la flexión está en el rango.",
+    "voley carrera de remate ultimos dos pasos");
+
+  // momento del salto: cuándo la cadera llegó más alto
+  const salto = cuadros.filter(c => Math.abs(c.t - g.t) < 0.8 && visible(c.p, [23, 24]));
+  if (salto.length){
+    const cadera = c => c.p[23].y + c.p[24].y;
+    const cima = salto.reduce((m, c) => cadera(c) < cadera(m) ? c : m);
+    const dif = g.t - cima.t;
+    html += tarjeta("Tiempo de salto", Math.abs(dif) < 0.12 ? "en el punto justo" : `${Math.abs(dif).toFixed(2)} s ${dif > 0 ? "temprano" : "tarde"}`,
+      "pegar cuando estás en lo más alto",
+      Math.abs(dif) < 0.12 ? "Bien: le pegás arriba de todo." : dif > 0 ? "Cuando pegás ya estás bajando: arrancá la carrera un poco después." : "Pegás todavía subiendo: arrancá un poco antes. En ataques rápidos esto puede estar bien.",
+      "voley remate timing del salto ejercicios");
+  }
+
+  if (pelota && red){
+    const delante = (pelota.x - g.p[lado[1]].x) * Math.sign(red.x - g.p[lado[1]].x) > 0;
+    html += tarjeta("Posición de la pelota", delante ? "delante del hombro" : "detrás del hombro", "un poco delante del hombro que pega",
+      delante ? "Bien: la tenés delante." : "La pelota te quedó atrás: frená la carrera un paso antes para llegar por detrás de ella.",
+      "voley remate punto de contacto ejercicios");
+  }
+
+  const cm = Number($("altura").value);
+  if (red && carga && cm > 100){
+    const largos = cuadros.filter(c => visible(c.p, [0, 27, 28])).map(c => Math.max(c.p[27].y, c.p[28].y) - c.p[0].y).sort((a, b) => a - b);
+    if (largos.length){
+      const porCm = largos[Math.floor(largos.length * 0.9)] / (cm * 0.87); // nariz a tobillo
+      const dist = Math.abs(red.x - (carga.p[27].x + carga.p[28].x) / 2) / porCm / 100;
+      html += tarjeta("Distancia a la red al saltar", dist.toFixed(1) + " m aprox.", "cerca de 1 m o más en pelota alta (menos en ataque rápido)",
+        dist < 0.8 ? "Saltás muy encima de la red: empezá la carrera más atrás y dejá la pelota delante." : "Tenés lugar para saltar hacia adelante sin tocar la red. Si la pelota te queda lejos, ajustá el último paso.",
+        "voley carrera de remate distancia a la red");
+    }
+  } else html += `<div class="res">Para ver la distancia a la red, escribí tu altura y tocá "Marcar red".</div>`;
+  $("resultados").innerHTML = html;
+}
+$("altura").oninput = () => { if (S) informe(); };
+
+$("archivo").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file || ocupado) return;
+  ocupado = true; e.target.disabled = true;
+  try { await analizar(file); }
+  catch (err) { $("estado").textContent = `Falló al ${paso}: ${err.message || err}. Página abierta desde: ${location.protocol}//${location.host}`; }
+  ocupado = false; e.target.disabled = false; e.target.value = "";
+};
+</script>
+</body>
+</html>
