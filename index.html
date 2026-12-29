@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analizador de remate</title>
+<style>
+:root{color-scheme:light;--fondo:#eef3fb;--tinta:#10254a;--caja:#fff;--azul:#1d55c4;--pelota:#ffc928}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--fondo:#0c1730;--tinta:#e8eefb;--caja:#172647;--azul:#3d76e8}}
+body{margin:0 auto;max-width:36rem;padding:1rem;background:var(--fondo);color:var(--tinta);font:1rem/1.5 system-ui,sans-serif}
+h1{font-size:2rem;line-height:1.1;border-bottom:6px solid var(--pelota);padding-bottom:.5rem}
+label{display:block;background:var(--azul);color:#fff;padding:1rem;border-radius:.5rem;text-align:center;font-weight:700}
+input{display:block;width:100%;margin-top:.5rem}
+canvas{width:100%;margin-top:1rem;display:none}
+button{padding:.6rem 1rem;margin:.25rem .25rem 0 0;border:2px solid var(--azul);background:var(--caja);color:var(--tinta);border-radius:.4rem}
+.res{background:var(--caja);padding:.75rem 1rem;border-radius:.5rem;margin-top:1rem}
+a{color:inherit}
+</style>
+</head>
+<body>
+<h1>Analizador de remate</h1>
+<p>Filmá de costado, con el celular quieto, el cuerpo entero en cuadro y vos solo. Video de hasta 15 segundos con un remate.</p>
+<label>Elegir video<input id="archivo" type="file" accept="video/*"></label>
+<p id="estado" role="status"></p>
+<canvas id="lienzo"></canvas>
+<div id="botones"></div>
+<div id="resultados"></div>
+<p><small>Prueba experimental. Las medidas son aproximadas y las referencias son orientativas: confirmalas con tu entrenador. El video no se sube a ningún lado.</small></p>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const $ = id => document.getElementById(id);
+const video = document.createElement("video");
+video.muted = true; video.playsInline = true; video.preload = "auto";
+const lienzo = $("lienzo"), ctx = lienzo.getContext("2d");
+let detector, huesos, reloj = 0, ocupado = false, paso = "";
+
+async function cargarDetector(){
+  if (detector) return;
+  const { PoseLandmarker, FilesetResolver } = await import(CDN + "/vision_bundle.mjs");
+  const archivos = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+  huesos = PoseLandmarker.POSE_CONNECTIONS;
+  detector = await PoseLandmarker.createFromOptions(archivos, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task" },
+    runningMode: "VIDEO", numPoses: 1
+  });
+}
+
+const esperar = (evento) => new Promise((ok, mal) => {
+  video.addEventListener(evento, ok, { once: true });
+  video.addEventListener("error", () => mal(new Error("No pude abrir ese video")), { once: true });
+});
+
+async function irA(t){
+  const listo = esperar("seeked");
+  video.currentTime = t;
+  await listo;
+}
+
+// ángulo en grados en el punto b
+function angulo(a, b, c){
+  const r = Math.abs(Math.atan2(c.y-b.y, c.x-b.x) - Math.atan2(a.y-b.y, a.x-b.x)) * 180 / Math.PI;
+  return Math.round(r > 180 ? 360 - r : r);
+}
+const visible = (p, ids) => ids.every(i => (p[i].visibility ?? 1) > 0.5);
+
+async function mostrar(cuadro){
+  await irA(cuadro.t);
+  ctx.drawImage(video, 0, 0, lienzo.width, lienzo.height);
+  ctx.strokeStyle = "#ffc928"; ctx.lineWidth = Math.max(3, lienzo.width / 200);
+  for (const { start, end } of huesos){
+    const a = cuadro.p[start], b = cuadro.p[end];
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+}
+
+function tarjeta(titulo, valor, texto, busqueda){
+  const url = "https://www.youtube.com/results?search_query=" + encodeURIComponent(busqueda);
+  return `<div class="res"><strong>${titulo}: ${valor}</strong><br>${texto}<br><a href="${url}" target="_blank" rel="noopener">Buscar videos de ejercicios</a></div>`;
+}
+
+async function analizar(file){
+  $("botones").innerHTML = $("resultados").innerHTML = "";
+  lienzo.style.display = "none";
+  $("estado").textContent = "Cargando el detector (la primera vez tarda un poco)…";
+  paso = "cargar el detector";
+  await cargarDetector();
+  paso = "abrir el video";
+  const cargado = esperar("loadeddata");
+  video.src = URL.createObjectURL(file);
+  video.load();
+  await cargado;
+  if (!(video.duration <= 15.5)) throw new Error("Recortá el video a 15 segundos o menos");
+  lienzo.width = video.videoWidth; lienzo.height = video.videoHeight;
+
+  paso = "analizar el video";
+  const cuadros = [];
+  for (let t = 0.01; t < video.duration; t += 1/15){
+    await irA(t);
+    reloj += 100; // MediaPipe exige tiempos siempre crecientes
+    const r = detector.detectForVideo(video, reloj);
+    if (r.landmarks.length){
+      // pasar a píxeles para que los ángulos no se deformen
+      const p = r.landmarks[0].map(q => ({ x: q.x*lienzo.width, y: q.y*lienzo.height, visibility: q.visibility }));
+      cuadros.push({ t, p });
+    }
+    $("estado").textContent = `Analizando… ${Math.round(t / video.duration * 100)} %`;
+  }
+
+  paso = "buscar el golpe";
+  // golpe: momento en que una muñeca (15 o 16) llega más alto, por encima del hombro
+  let golpe, lado;
+  for (const c of cuadros) for (const [muneca, hombro, codo] of [[15,11,13],[16,12,14]]){
+    if (visible(c.p, [muneca, hombro, codo]) && c.p[muneca].y < c.p[hombro].y && (!golpe || c.p[muneca].y < golpe.p[lado[0]].y)){
+      golpe = c; lado = [muneca, hombro, codo];
+    }
+  }
+  if (!golpe) throw new Error("No encontré el golpe. Probá con más luz y el cuerpo entero en cuadro");
+
+  // carga: rodilla más flexionada en los 3 segundos previos
+  let carga, rodilla = 181;
+  for (const c of cuadros.filter(c => c.t < golpe.t && c.t > golpe.t - 3)){
+    for (const [a, b, d] of [[23,25,27],[24,26,28]]){
+      if (!visible(c.p, [a, b, d])) continue;
+      const g = angulo(c.p[a], c.p[b], c.p[d]);
+      if (g < rodilla){ rodilla = g; carga = c; }
+    }
+  }
+
+  const brazo = angulo(golpe.p[lado[1]], golpe.p[lado[2]], golpe.p[lado[0]]);
+  let html = tarjeta("Brazo al pegar", brazo + "°",
+    brazo >= 150 ? "Llegás con el brazo bastante extendido (180° es totalmente recto)." : "El codo se ve flexionado. Probá pegar más arriba, con el brazo más estirado y delante de la cabeza.",
+    "voley remate extension de brazo ejercicios");
+  html += carga ? tarjeta("Rodilla antes de saltar", rodilla + "°",
+    rodilla > 130 ? "Flexionás poco (180° es pierna recta). Probá bajar un poco más antes de saltar." : "Hay una buena flexión para impulsarte.",
+    "voley remate carrera e impulso ejercicios")
+    : `<div class="res">No llegué a ver bien las piernas antes del golpe.</div>`;
+  $("resultados").innerHTML = html;
+
+  for (const [nombre, c] of [["Ver el golpe", golpe], ["Ver la carga", carga]]){
+    if (!c) continue;
+    const b = document.createElement("button");
+    b.textContent = nombre;
+    b.onclick = () => { if (!ocupado) mostrar(c); };
+    $("botones").append(b);
+  }
+  lienzo.style.display = "block";
+  await mostrar(golpe);
+  $("estado").textContent = "Listo. Revisá que el esqueleto coincida con tu cuerpo.";
+}
+
+$("archivo").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file || ocupado) return;
+  ocupado = true; e.target.disabled = true;
+  try { await analizar(file); }
+  catch (err) { $("estado").textContent = `Falló al ${paso}: ${err.message || err}. Página abierta desde: ${location.protocol}//${location.host}`; }
+  ocupado = false; e.target.disabled = false; e.target.value = "";
+};
+</script>
+</body>
+</html>
